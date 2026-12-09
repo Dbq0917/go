@@ -3,17 +3,22 @@ package jsoniter
 import (
 	"fmt"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // ReadString read string from iterator
 func (iter *Iterator) ReadString() (ret string) {
 	c := iter.nextToken()
 	if c == '"' {
+		hasInvalidUTF8 := false
 		for i := iter.head; i < iter.tail; i++ {
 			c := iter.buf[i]
 			if c == '"' {
 				ret = string(iter.buf[iter.head:i])
 				iter.head = i + 1
+				if hasInvalidUTF8 {
+					ret = replaceInvalidUTF8(ret)
+				}
 				return ret
 			} else if c == '\\' {
 				break
@@ -21,6 +26,15 @@ func (iter *Iterator) ReadString() (ret string) {
 				iter.ReportError("ReadString",
 					fmt.Sprintf(`invalid control character found: %d`, c))
 				return
+			} else if c >= utf8.RuneSelf {
+				// the string is fully buffered when the closing quote is
+				// found here, so a sequence truncated at iter.tail can only
+				// happen when the slow path takes over and re-validates
+				if r, size := utf8.DecodeRune(iter.buf[i:iter.tail]); r == utf8.RuneError && size == 1 {
+					hasInvalidUTF8 = true
+				} else {
+					i += size - 1
+				}
 			}
 		}
 		return iter.readStringSlowPath()
@@ -35,20 +49,53 @@ func (iter *Iterator) ReadString() (ret string) {
 func (iter *Iterator) readStringSlowPath() (ret string) {
 	var str []byte
 	var c byte
+	hasNonASCII := false
 	for iter.Error == nil {
 		c = iter.readByte()
 		if c == '"' {
+			if hasNonASCII && !utf8.Valid(str) {
+				return replaceInvalidUTF8(string(str))
+			}
 			return string(str)
 		}
 		if c == '\\' {
 			c = iter.readByte()
 			str = iter.readEscapedChar(c, str)
 		} else {
+			if c >= utf8.RuneSelf {
+				hasNonASCII = true
+			}
 			str = append(str, c)
 		}
 	}
 	iter.ReportError("readStringSlowPath", "unexpected end of input")
 	return
+}
+
+// replaceInvalidUTF8 converts every invalid UTF-8 byte into the unicode
+// replacement character, one replacement character per invalid byte,
+// mirroring how encoding/json unmarshals string literals.
+func replaceInvalidUTF8(s string) string {
+	var str []byte
+	start := 0
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			if str == nil {
+				str = make([]byte, 0, len(s)+8)
+			}
+			str = append(str, s[start:i]...)
+			str = append(str, "\uFFFD"...)
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	if str == nil {
+		return s
+	}
+	return string(append(str, s[start:]...))
 }
 
 func (iter *Iterator) readEscapedChar(c byte, str []byte) []byte {
